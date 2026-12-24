@@ -1,497 +1,702 @@
-"""Design a railway from population data.
+"""Candidate A: lattice-graph greedy growth, deterministic multi-start.
 
-Method: a lattice candidate graph over populated ground plus the peaks.
-1. Grow a core joining every peak, each time routing the cheapest path to
-   the existing network where track through crowded cells is discounted.
-2. Add shortcut/cycle edges greedily until peak-to-peak detour and the
-   bridge (cut-off) share are comfortably low.
-3. Grow coverage branches greedily by newly covered people per km until
-   the marginal gain falls below a threshold.
-4. Prune edges whose unique coverage is worth less than their length,
-   guarding detour and cut-off.
-Deterministic; reads only the input city file.
+Reads city.json {"people": [[x,y,pop],...], "peaks": [[x,y],...]} and
+writes network.json {"nodes", "links", "peaks"}.  No city-specific data,
+no randomness, no network access; only numpy/scipy + stdlib.
+
+Per start (6 fixed parameter sets: lattice spacing 0.6-1.0 km, lattice
+offset, greedy temperaments), the pipeline is:
+ 1. Candidate graph: peaks (exact nodes) + lattice nodes near population
+    (plus a guaranteed lattice chain from each peak to the peak medoid),
+    edges = 8 lattice offsets (king + knight moves), peak-lattice
+    <=2.5 km, peak-peak <=6 km.  Each candidate edge knows the people
+    cells within 0.99 km of its segment.
+ 2. Peak core tree: Steiner-style greedy insertion.  Repeatedly run
+    multi-source Dijkstra from the current tree over the candidate graph
+    with edge weight = length discounted by corridor population, and add
+    the path to the nearest unconnected peak.
+ 3. Core augmentation: add straight chords (active-active <=5 km,
+    peak-active <=8 km, peak-peak <=12 km) chosen by shadow-priced
+    (detour reduction + counted-bridge km removed + coverage gain) per
+    km, until all-peak detour <=1.34 and cut-off <=0.014.  Only bridges
+    separating peaks are priced: coverage branches are leaves with no
+    peak beyond them and do not add cut-off.
+ 4. Coverage growth: lazy-heap frontier greedy adding the edge with the
+    highest marginal newly-covered population per km, with a spacing
+    discount (cells already within 1.9 km of track count less, pushing
+    lines ~2 km apart), until coverage >=0.79.
+ 5. Augment again if needed, then prune: try deleting edges (lowest
+    unique-coverage loss per km first, detached branches deleted with
+    them); keep a deletion only if coverage >=0.775, all-peak detour
+    <=1.37 and cut-off <=0.020.
+The shortest start meeting cov>=0.772 / detour<=1.38 / cut-off<=0.021
+(all peaks counted, i.e. conservative) wins.
 """
-import json, sys, heapq
+import heapq
+import json
+import math
+import sys
+
 import numpy as np
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
+from scipy.sparse.csgraph import dijkstra as sp_dijkstra
 from scipy.spatial import cKDTree
 
-# parameters
-P = dict(
-    spacing=1.0,
-    node_pop=150.0,     # pop within 1.6km to keep a lattice node
-    route_discount=2500.0,  # people/km that halves routing cost
-    detour_target=1.32,
-    cutoff_target=0.015,
-    cov_gain_abs=8000.0,  # newly covered people per km to keep growing
-    cov_max=0.88,
-    chord_weight=1.0,
+PARAMS = dict(
+    spacing=0.75,          # lattice spacing km
+    node_pop_frac=0.00004,  # keep lattice node if pop within 1.6km > frac*total
+    path_discount=0.45,   # max discount for corridor population in core paths
+    cov_target=0.79,
+    det_target=1.34,
+    cut_target=0.014,
+    cov_floor=0.775,       # pruning floors / caps
+    det_cap=1.37,
+    cut_cap=0.020,
+    chord_km=5.0,
+    w_det=520.0,          # km-equivalent per unit mean-detour reduction
+    w_cov=950.0,          # km-equivalent per unit coverage fraction
+    w_cut=1.25,           # km-equivalent per counted-bridge km removed
+    aug_min_ratio=0.55,   # stop augmentation below this benefit/length
+    cov_min_gain=0.00025,  # min marginal coverage frac per km
+    cov_max_len=1.8,      # coverage growth only uses short lattice edges
+    aug_batch=1,          # chords added per augmentation recomputation
+    soft_r=1.9,           # spacing discount radius for coverage greedy
+    soft_discount=0.45,   # gain weight for cells already within soft_r of track
+    augment_first=1,      # 1: mesh before coverage; 0: coverage first
+    w_save=0.0,           # value per km of path length a chord shortcuts
+    lat_offset=(0.0, 0.0),  # lattice shift
 )
 
 
-def build(people, peaks, par=None):
-    par = dict(P, **(par or {}))
-    _pop = sum(p[2] for p in people)
-    par["cov_gain_min"] = par["cov_gain_abs"] / max(1.0, _pop)
-    if par.get("adaptive", True):
-        import math as _m
-        t = (_m.log10(max(_pop, 1e6)) - _m.log10(3e6)) / (_m.log10(13e6) - _m.log10(3e6))
-        t = min(1.15, max(-0.15, t))
-        par["cov_target"] = par.get("cov_target", 0.74 + 0.06 * t)
-        par["detour_target"] = par.get("detour_target_override", 1.42 - 0.07 * t)
-        par["cutoff_target"] = par.get("cutoff_target_override", 0.070 - 0.030 * t)
-        par["cov_max"] = par["cov_target"] + 0.025
-        par["cov_gain_min"] = (par["cov_gain_abs"] * (_pop / 5e6) ** 0.35) / _pop
-    X = np.asarray(people, float)
-    PK = np.asarray(peaks, float)
-    npk = len(PK)
-    total_pop = X[:, 2].sum()
-    s = par["spacing"]
+class Builder:
+    def __init__(self, people, peaks, params=None):
+        self.p = dict(PARAMS)
+        if params:
+            self.p.update(params)
+        self.people = np.asarray(people, float)
+        self.peaks = np.asarray(peaks, float)
+        self.P = len(self.peaks)
+        self.pop = self.people[:, 2]
+        self.total_pop = float(self.pop.sum())
+        self.cell_tree = cKDTree(self.people[:, :2])
+        self._xs = self.people[:, 0].tolist()
+        self._ys = self.people[:, 1].tolist()
+        self._bins = {}
+        for i, (x, y) in enumerate(zip(self._xs, self._ys)):
+            self._bins.setdefault((math.floor(x), math.floor(y)), []).append(i)
+        self._build_nodes()
+        self._build_candidates()
+        # dynamic state
+        self.edges = []          # list of [u, v, length, cells(array), alive]
+        self.edge_key = {}       # (min,max) -> edge index in self.edges
+        self.covered = np.zeros(len(self.people), dtype=np.int32)
+        self.soft = np.zeros(len(self.people), dtype=np.int32)
+        self.covered_pop = 0.0
+        self.active = np.zeros(len(self.nodes), dtype=bool)
+        self.total_len = 0.0
 
-    # ---- candidate nodes: lattice over populated ground + peaks ----
-    tree = cKDTree(X[:, :2])
-    axis = np.arange(-30.0, 30.0 + 1e-9, s)
-    gx, gy = np.meshgrid(axis, axis)
-    grid = np.column_stack([gx.ravel(), gy.ravel()])
-    near = tree.query_ball_point(grid, 1.6)
-    keep = np.array([X[idx, 2].sum() if idx else 0.0 for idx in near]) >= par["node_pop"]
-    # always keep lattice nodes near a peak so peaks can plug in
-    pk_near = cKDTree(PK).query(grid)[0] <= 2.2
-    keep |= pk_near
-    lat = grid[keep]
-    nlat = len(lat)
-    nodes = np.vstack([PK, lat])          # peaks are nodes 0..npk-1
-    n = len(nodes)
-    lat_index = {}
-    # map rounded lattice coords to node id
-    for i, (x, y) in enumerate(lat):
-        lat_index[(round(x / s), round(y / s))] = npk + i
+    # ---------- candidate graph ----------
+    def _build_nodes(self):
+        p = self.p
+        s = p["spacing"]
+        ox, oy = p["lat_offset"]
+        coords_x = np.arange(-30.0 + ox, 30.0 + 1e-9, s)
+        coords_y = np.arange(-30.0 + oy, 30.0 + 1e-9, s)
+        gx, gy = np.meshgrid(coords_x, coords_y)
+        lat = np.column_stack([gx.ravel(), gy.ravel()])
+        # population within 1.6 km of each lattice point
+        idx = self.cell_tree.query_ball_point(lat, 1.6)
+        near_pop = np.array([self.pop[i].sum() if i else 0.0 for i in idx])
+        keep = near_pop > p["node_pop_frac"] * self.total_pop
+        # also keep lattice points near peaks so core paths can pass
+        dpeak, _ = cKDTree(self.peaks).query(lat)
+        keep |= dpeak <= 2.0
+        # guarantee a lattice chain from every peak towards the peak
+        # medoid, so an isolated satellite peak can always be connected
+        straight = np.hypot(*(self.peaks[:, None, :] - self.peaks[None, :, :]).transpose(2, 0, 1))
+        medoid = self.peaks[int(np.argmin(straight.sum(axis=1)))]
+        nx, ny = len(coords_x), len(coords_y)
+        for pk in self.peaks:
+            steps = max(1, int(math.dist(pk, medoid) / (0.9 * s)) + 1)
+            for t in np.linspace(0.0, 1.0, steps + 1):
+                x, y = pk + t * (medoid - pk)
+                ix = min(nx - 1, max(0, round((x + 30.0 - ox) / s)))
+                iy = min(ny - 1, max(0, round((y + 30.0 - oy) / s)))
+                keep[iy * nx + ix] = True
+        lat = lat[keep]
+        self.lat_start = self.P
+        self.nodes = np.vstack([self.peaks, lat])
+        self.node_tree = cKDTree(self.nodes)
+        # lattice index lookup by rounded coords
+        self.lat_index = {}
+        for i, (x, y) in enumerate(lat):
+            self.lat_index[(round((x - ox) / s), round((y - oy) / s))] = self.lat_start + i
 
-    edges = []  # (u, v)
-    for i, (x, y) in enumerate(lat):
-        cx, cy = round(x / s), round(y / s)
-        for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
-            j = lat_index.get((cx + dx, cy + dy))
-            if j is not None:
-                edges.append((npk + i, j))
-    # peak plug-ins: nearest lattice nodes
-    ltree = cKDTree(lat)
-    d_pk, i_pk = ltree.query(PK, k=min(8, nlat))
-    for a in range(npk):
-        for d, j in zip(np.atleast_1d(d_pk[a]), np.atleast_1d(i_pk[a])):
-            if d <= 2.6:
-                edges.append((a, npk + int(j)))
-    # peak-peak candidate chords (k nearest)
-    ptree = cKDTree(PK)
-    d_pp, i_pp = ptree.query(PK, k=min(9, npk))
-    for a in range(npk):
-        for d, b in zip(np.atleast_1d(d_pp[a])[1:], np.atleast_1d(i_pp[a])[1:]):
-            if a < b:
-                edges.append((a, int(b)))
-    edges = sorted(set((min(u, v), max(u, v)) for u, v in edges if u != v))
-    U = np.array([e[0] for e in edges]); V = np.array([e[1] for e in edges])
-    EL = np.hypot(*(nodes[U] - nodes[V]).T)
-    m = len(edges)
-    edge_id = {e: i for i, e in enumerate(edges)}
-    adj = [[] for _ in range(n)]
-    for i, (u, v) in enumerate(edges):
-        adj[u].append(i); adj[v].append(i)
+    def corridor_cells(self, u, v, radius=0.99):
+        """People-cell indices within `radius` km of segment u-v (exact)."""
+        ax, ay = float(self.nodes[u][0]), float(self.nodes[u][1])
+        bx, by = float(self.nodes[v][0]), float(self.nodes[v][1])
+        abx, aby = bx - ax, by - ay
+        den = abx * abx + aby * aby or 1e-12
+        r2 = radius * radius
+        xs, ys, bins = self._xs, self._ys, self._bins
+        out = []
+        for ix in range(math.floor(min(ax, bx) - radius),
+                        math.floor(max(ax, bx) + radius) + 1):
+            for iy in range(math.floor(min(ay, by) - radius),
+                            math.floor(max(ay, by) + radius) + 1):
+                for i in bins.get((ix, iy), ()):
+                    px, py = xs[i] - ax, ys[i] - ay
+                    t = (px * abx + py * aby) / den
+                    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                    dx, dy = px - t * abx, py - t * aby
+                    if dx * dx + dy * dy <= r2:
+                        out.append(i)
+        return np.array(out, dtype=np.int64)
 
-    # ---- coverage incidence: cells within 1 km of each edge ----
-    # sample each segment, union cells near samples (slightly conservative)
-    inc_e, inc_c = [], []
-    for i, (u, v) in enumerate(edges):
-        p, q = nodes[u], nodes[v]
-        k = max(2, int(EL[i] / 0.25) + 1)
-        pts = p + (q - p) * np.linspace(0, 1, k)[:, None]
-        cells = set()
-        for lst in tree.query_ball_point(pts, 1.0):
-            cells.update(lst)
-        for c in cells:
-            inc_e.append(i); inc_c.append(c)
-    inc_e = np.array(inc_e); inc_c = np.array(inc_c)
-    cell_pop = X[:, 2]
-    cover_count = np.zeros(len(X), dtype=np.int32)
-    in_net = np.zeros(m, dtype=bool)
-    net_nodes = np.zeros(n, dtype=bool)
-
-    def edge_new_pop():
-        w = cell_pop[inc_c] * (cover_count[inc_c] == 0)
-        return np.bincount(inc_e, weights=w, minlength=m)
-
-    def add_edge(i):
-        if in_net[i]:
-            return
-        in_net[i] = True
-        net_nodes[U[i]] = net_nodes[V[i]] = True
-        sel = inc_e == i
-        np.add.at(cover_count, inc_c[sel], 1)
-
-    # incidence slices per edge for fast add: sort by edge
-    order = np.argsort(inc_e, kind="stable")
-    inc_e_s, inc_c_s = inc_e[order], inc_c[order]
-    inc_start = np.searchsorted(inc_e_s, np.arange(m + 1))
-    def add_edge_fast(i):
-        if in_net[i]:
-            return
-        in_net[i] = True
-        net_nodes[U[i]] = net_nodes[V[i]] = True
-        np.add.at(cover_count, inc_c_s[inc_start[i]:inc_start[i + 1]], 1)
-    add_edge = add_edge_fast
-
-    def coverage():
-        return float(cell_pop[cover_count > 0].sum() / total_pop)
-
-    def net_length():
-        return float(EL[in_net].sum())
-
-    # ---- phase 1: grow core joining all peaks (Steiner greedy) ----
-    # seed: peak closest to population centroid
-    cent = (X[:, :2] * X[:, 2:3]).sum(0) / total_pop
-    seed = int(np.argmin(np.hypot(*(PK - cent).T)))
-    net_nodes[seed] = True
-    connected_peaks = {seed}
-    while len(connected_peaks) < npk:
-        newpop = edge_new_pop()
-        # routing cost: length discounted by newly covered people per km
-        cost = EL / (1.0 + (newpop / np.maximum(EL, 1e-9)) / par["route_discount"])
-        cost = np.where(in_net, 1e-6, cost)
-        g = csr_matrix((np.r_[cost, cost], (np.r_[U, V], np.r_[V, U])), shape=(n, n))
-        src = np.where(net_nodes)[0]
-        dist, pred = dijkstra(g, indices=src, return_predecessors=True)
-        # dist shape (len(src), n); best source per node
-        best = np.argmin(dist, axis=0)
-        dmin = dist[best, np.arange(n)]
-        # cheapest unconnected peak
-        cand = [a for a in range(npk) if a not in connected_peaks]
-        target = min(cand, key=lambda a: dmin[a])
-        # walk predecessors back to network
-        node, si = target, best[target]
-        path_nodes = [node]
-        while pred[si, node] != -9999:
-            node = pred[si, node]
-            path_nodes.append(node)
-            if net_nodes[node]:
-                break
-        for a, b in zip(path_nodes, path_nodes[1:]):
-            ei = edge_id.get((min(a, b), max(a, b)))
-            if ei is not None:
-                add_edge(ei)
-        net_nodes[target] = True
-        # any other peaks now in network count as connected
-        for a in range(npk):
-            if net_nodes[a]:
-                connected_peaks.add(a)
-
-    # ---- helpers for detour / cutoff on current network ----
-    straight = np.hypot(PK[:, None, 0] - PK[None, :, 0], PK[:, None, 1] - PK[None, :, 1])
-    iu = np.triu_indices(npk, 1)
-
-    def peak_distances():
-        idx = np.where(in_net)[0]
-        g = csr_matrix((np.r_[EL[idx], EL[idx]], (np.r_[U[idx], V[idx]], np.r_[V[idx], U[idx]])), shape=(n, n))
-        D = dijkstra(g, indices=list(range(npk)))  # npk x n
-        return D
-
-    def detour_of(D):
-        pd = D[:, :npk]
-        return float(np.mean(pd[iu] / straight[iu]))
-
-    def bridges_and_cutoff():
-        # iterative DFS bridge finding on network subgraph
-        idx = np.where(in_net)[0]
-        nadj = {}
-        for i in idx:
-            nadj.setdefault(int(U[i]), []).append((int(V[i]), int(i)))
-            nadj.setdefault(int(V[i]), []).append((int(U[i]), int(i)))
-        disc, low, parent_edge = {}, {}, {}
-        bridges = []
-        timer = [0]
-        sys.setrecursionlimit(100000)
-        def dfs(u, pe):
-            timer[0] += 1
-            disc[u] = low[u] = timer[0]
-            for w, ei in nadj.get(u, []):
-                if ei == pe:
+    def _build_candidates(self):
+        p, s = self.p, self.p["spacing"]
+        pairs = set()
+        offsets = [(1, 0), (0, 1), (1, 1), (1, -1),
+                   (2, 1), (2, -1), (1, 2), (1, -2)]
+        for (ix, iy), i in self.lat_index.items():
+            for dx, dy in offsets:
+                j = self.lat_index.get((ix + dx, iy + dy))
+                if j is not None:
+                    pairs.add((min(i, j), max(i, j)))
+        # peak-lattice and peak-peak
+        for i in range(self.P):
+            for j in self.node_tree.query_ball_point(self.nodes[i], 6.0):
+                if j == i:
                     continue
-                if w in disc:
-                    low[u] = min(low[u], disc[w])
-                else:
-                    dfs(w, ei)
-                    low[u] = min(low[u], low[w])
-                    if low[w] > disc[u]:
-                        bridges.append(ei)
-        for u in list(nadj):
-            if u not in disc:
-                dfs(u, -1)
-        # peak-separating bridge length: remove bridges, count peaks per part
-        bset = set(bridges)
-        comp = {}
-        cid = 0
-        for u in nadj:
-            if u in comp:
+                d = math.dist(self.nodes[i], self.nodes[j])
+                if (j < self.P and d <= 6.0) or (j >= self.P and d <= 2.5):
+                    pairs.add((min(i, j), max(i, j)))
+        pairs = sorted(pairs)
+        self.cand_u = np.array([a for a, _ in pairs])
+        self.cand_v = np.array([b for _, b in pairs])
+        self.cand_len = np.hypot(*(self.nodes[self.cand_u] - self.nodes[self.cand_v]).T)
+        self.cand_cells = [self.corridor_cells(u, v) for u, v in pairs]
+        self.cand_pop = np.array([self.pop[c].sum() if len(c) else 0.0
+                                  for c in self.cand_cells])
+        self.cand_soft = [None] * len(pairs)
+        self.adj = [[] for _ in range(len(self.nodes))]
+        for eid, (u, v) in enumerate(pairs):
+            self.adj[u].append((v, eid))
+            self.adj[v].append((u, eid))
+        self.cand_selected = np.zeros(len(pairs), dtype=bool)
+
+    # ---------- edge state ----------
+    def add_edge(self, u, v, cells=None, soft_cells=None):
+        key = (min(u, v), max(u, v))
+        if key in self.edge_key:
+            return self.edge_key[key]
+        length = math.dist(self.nodes[u], self.nodes[v])
+        if cells is None:
+            cells = self.corridor_cells(u, v)
+        if soft_cells is None:
+            soft_cells = self.corridor_cells(u, v, self.p["soft_r"])
+        idx = len(self.edges)
+        self.edges.append([u, v, length, cells, True, -1, soft_cells])
+        self.edge_key[key] = idx
+        self.active[u] = self.active[v] = True
+        self.total_len += length
+        if len(cells):
+            new = cells[self.covered[cells] == 0]
+            self.covered_pop += float(self.pop[new].sum())
+            self.covered[cells] += 1
+        if len(soft_cells):
+            self.soft[soft_cells] += 1
+        return idx
+
+    def remove_edge(self, idx):
+        u, v, length, cells, alive = self.edges[idx][:5]
+        assert alive
+        self.edges[idx][4] = False
+        del self.edge_key[(min(u, v), max(u, v))]
+        self.total_len -= length
+        if len(cells):
+            self.covered[cells] -= 1
+            lost = cells[self.covered[cells] == 0]
+            self.covered_pop -= float(self.pop[lost].sum())
+        soft_cells = self.edges[idx][6]
+        if len(soft_cells):
+            self.soft[soft_cells] -= 1
+
+    @property
+    def cov(self):
+        return self.covered_pop / self.total_pop
+
+    def alive_edges(self):
+        return [e for e in self.edges if e[4]]
+
+    # ---------- metrics on current network (all peaks counted) ----------
+    def metrics(self, want_dist=False):
+        es = self.alive_edges()
+        if not es:
+            return dict(detour=9.9, cutoff=1.0, length=0.0)
+        u = np.array([e[0] for e in es]); v = np.array([e[1] for e in es])
+        w = np.array([e[2] for e in es])
+        act = np.unique(np.r_[u, v, np.arange(self.P)])
+        remap = np.full(len(self.nodes), -1, dtype=np.int64)
+        remap[act] = np.arange(len(act))
+        g = csr_matrix((np.r_[w, w], (np.r_[remap[u], remap[v]],
+                                       np.r_[remap[v], remap[u]])),
+                       shape=(len(act), len(act)))
+        Dc = sp_dijkstra(g, indices=[int(remap[i]) for i in range(self.P)])
+        D = np.full((self.P, len(self.nodes)), np.inf)
+        D[:, act] = Dc
+        Dpp = D[:, :self.P]
+        if not np.isfinite(Dpp).all():
+            return dict(detour=9.9, cutoff=1.0, length=self.total_len,
+                        dist=D if want_dist else None)
+        straight = np.hypot(*(self.peaks[:, None, :] - self.peaks[None, :, :]).transpose(2, 0, 1))
+        iu = np.triu_indices(self.P, 1)
+        detour = float(np.mean(Dpp[iu] / straight[iu]))
+        # bridges via iterative DFS lowlink on alive graph
+        adj = {}
+        for ei, e in enumerate(es):
+            adj.setdefault(e[0], []).append((e[1], ei))
+            adj.setdefault(e[1], []).append((e[0], ei))
+        disc, low, parent_edge, subtree_peaks = {}, {}, {}, {}
+        bridges = []  # (edge_pos_in_es, subtree_peak_count)
+        timer = 0
+        for root in list(adj):
+            if root in disc:
                 continue
-            stack = [u]; comp[u] = cid
+            stack = [(root, iter(adj[root]))]
+            disc[root] = low[root] = timer; timer += 1
+            parent_edge[root] = -1
+            subtree_peaks[root] = 1 if root < self.P else 0
+            order = [root]
             while stack:
-                cur = stack.pop()
-                for w, ei in nadj[cur]:
-                    if ei in bset or w in comp:
+                node, it = stack[-1]
+                advanced = False
+                for nb, ei in it:
+                    if ei == parent_edge[node]:
                         continue
-                    comp[w] = cid; stack.append(w)
-            cid += 1
-        # bridge-block tree
-        tree_adj = {}
-        for ei in bridges:
-            a, b = comp[int(U[ei])], comp[int(V[ei])]
-            tree_adj.setdefault(a, []).append((b, ei))
-            tree_adj.setdefault(b, []).append((a, ei))
-        held = np.zeros(cid, dtype=int)
-        for a in range(npk):
-            if a in comp:
-                held[comp[a]] += 1
-        total_pk = held.sum()
-        cutoff_km = 0.0
-        sep_bridges = set()
-        # root each tree, subtree peak counts
-        seen = set()
-        parent = {}
-        for root in range(cid):
-            if root in seen:
-                continue
-            order = [root]; seen.add(root); parent[root] = (-1, -1)
-            for cur in order:
-                for nb, ei in tree_adj.get(cur, []):
-                    if nb not in seen:
-                        seen.add(nb); parent[nb] = (cur, ei); order.append(nb)
-            sub = held.copy()
-            for cur in reversed(order):
-                p, ei = parent[cur]
-                if p >= 0:
-                    if 0 < sub[cur] < total_pk:
-                        cutoff_km += EL[ei]; sep_bridges.add(ei)
-                    sub[p] += sub[cur]
-        return bridges, sep_bridges, comp, tree_adj, cutoff_km
+                    if nb in disc:
+                        low[node] = min(low[node], disc[nb])
+                    else:
+                        disc[nb] = low[nb] = timer; timer += 1
+                        parent_edge[nb] = ei
+                        subtree_peaks[nb] = 1 if nb < self.P else 0
+                        stack.append((nb, iter(adj[nb])))
+                        order.append(nb)
+                        advanced = True
+                        break
+                if not advanced:
+                    stack.pop()
+                    if stack:
+                        par = stack[-1][0]
+                        subtree_peaks[par] += subtree_peaks[node]
+                        low[par] = min(low[par], low[node])
+                        if low[node] > disc[par]:
+                            bridges.append((parent_edge[node], subtree_peaks[node]))
+        cut_km = sum(es[ei][2] for ei, sp in bridges if 0 < sp < self.P)
+        out = dict(detour=detour, cutoff=cut_km / max(self.total_len, 1e-9),
+                   cut_km=cut_km, length=self.total_len, bridges=bridges, es=es)
+        if want_dist:
+            out["dist"] = D
+            out["Dpp"] = Dpp
+            out["straight"] = straight
+        return out
 
-    # ---- phase 2: add chords until detour/cutoff targets ----
-    for _ in range(400):
-        D = peak_distances()
-        det = detour_of(D)
-        bridges, sep, comp, tree_adj, cutoff_km = bridges_and_cutoff()
-        length = net_length()
-        cut_share = cutoff_km / max(length, 1e-9)
-        if det <= par["detour_target"] and cut_share <= par["cutoff_target"]:
-            break
-        # candidate edges: not in net, both ends in net
-        cand = np.where(~in_net & net_nodes[U] & net_nodes[V])[0]
-        if len(cand) == 0:
-            break
-        # detour gain per candidate (batched)
-        pd = D[:, :npk]
-        base = pd[iu] / straight[iu]
-        gains = np.zeros(len(cand))
-        A = D.T  # n x npk, distance node->peak
-        B = 64
-        for s0 in range(0, len(cand), B):
-            cc = cand[s0:s0 + B]
-            au, av = A[U[cc]], A[V[cc]]            # (b, npk)
-            via1 = au[:, :, None] + EL[cc][:, None, None] + av[:, None, :]
-            via2 = av[:, :, None] + EL[cc][:, None, None] + au[:, None, :]
-            newd = np.minimum(pd[None], np.minimum(via1, via2))
-            gains[s0:s0 + B] = np.maximum(0.0, (pd[None] - newd)[:, iu[0], iu[1]] / straight[iu][None]).sum(1)
-        # cutoff gain: peak-separating bridge km eliminated by cycle.
-        # approximate via bridge-block tree path; precompute parent/depth/prefix
-        # (only when cutoff above target)
-        cut_gain = np.zeros(len(cand))
-        if cut_share > par["cutoff_target"] and sep:
-            # LCA on block tree with prefix sums of separating bridge km
-            ncomp = (max(comp.values()) + 1) if comp else 0
-            par_node = -np.ones(ncomp, dtype=int); depth = np.zeros(ncomp, dtype=int)
-            pref = np.zeros(ncomp)
-            seen = np.zeros(ncomp, bool)
-            for root in range(ncomp):
-                if seen[root]:
+    # ---------- phase 2: core tree ----------
+    def core_tree(self):
+        p = self.p
+        # discounted candidate weights
+        frac = np.minimum(1.0, self.cand_pop / (0.010 * self.total_pop))
+        weight = self.cand_len * (1.0 - p["path_discount"] * frac)
+        # seed: peak medoid
+        straight = np.hypot(*(self.peaks[:, None, :] - self.peaks[None, :, :]).transpose(2, 0, 1))
+        seed = int(np.argmin(straight.sum(axis=1)))
+        in_tree = np.zeros(len(self.nodes), dtype=bool)
+        in_tree[seed] = True
+        self.active[seed] = True
+        peaks_done = {seed}
+        while len(peaks_done) < self.P:
+            # multi-source Dijkstra from tree nodes
+            dist = np.full(len(self.nodes), np.inf)
+            srcs = np.nonzero(in_tree)[0]
+            dist[srcs] = 0.0
+            prev = {}
+            heap = [(0.0, int(i)) for i in srcs]
+            heapq.heapify(heap)
+            target = None
+            adj, wt = self.adj, weight
+            while heap:
+                d, node = heapq.heappop(heap)
+                if d > dist[node] + 1e-12:
                     continue
-                seen[root] = True; stack = [root]
+                if node < self.P and node not in peaks_done:
+                    target = node
+                    break
+                for nb, eid in adj[node]:
+                    nd = d + wt[eid]
+                    if nd < dist[nb] - 1e-12:
+                        dist[nb] = nd
+                        prev[nb] = (node, eid)
+                        heapq.heappush(heap, (nd, nb))
+            if target is None:
+                break  # disconnected candidate graph (should not happen)
+            # walk path back to tree
+            node = target
+            while node in prev:
+                par, eid = prev[node]
+                u, v = int(self.cand_u[eid]), int(self.cand_v[eid])
+                if not self.cand_selected[eid]:
+                    self.cand_selected[eid] = True
+                    self.edges[self.add_edge(u, v, self.cand_cells[eid], self.cand_soft[eid])][5] = eid
+                in_tree[u] = in_tree[v] = True
+                if u < self.P:
+                    peaks_done.add(u)
+                if v < self.P:
+                    peaks_done.add(v)
+                node = par
+            peaks_done.add(target)
+
+    # ---------- phase 3: coverage growth ----------
+    def coverage_growth(self, target=None):
+        p = self.p
+        target = p["cov_target"] if target is None else target
+        heap = []
+
+        def gain(eid):
+            cells = self.cand_cells[eid]
+            if not len(cells):
+                return 0.0
+            unc = cells[self.covered[cells] == 0]
+            if not len(unc):
+                return 0.0
+            w = np.where(self.soft[unc] == 0, 1.0, p["soft_discount"])
+            return float((self.pop[unc] * w).sum()) / self.total_pop / self.cand_len[eid]
+
+        def push_incident(node):
+            for nb, eid in self.adj[node]:
+                if not self.cand_selected[eid] and self.cand_len[eid] <= p["cov_max_len"]:
+                    heapq.heappush(heap, (-gain(eid), eid))
+
+        for node in np.nonzero(self.active)[0]:
+            push_incident(int(node))
+        while heap and self.cov < target:
+            negg, eid = heapq.heappop(heap)
+            if self.cand_selected[eid]:
+                continue
+            u, v = int(self.cand_u[eid]), int(self.cand_v[eid])
+            if not (self.active[u] or self.active[v]):
+                continue
+            g = gain(eid)
+            if heap and g < -heap[0][0] - 1e-12:
+                heapq.heappush(heap, (-g, eid))
+                continue
+            if g < p["cov_min_gain"]:
+                break
+            self.cand_selected[eid] = True
+            was_u, was_v = self.active[u], self.active[v]
+            self.edges[self.add_edge(u, v, self.cand_cells[eid], self.cand_soft[eid])][5] = eid
+            if not was_u:
+                push_incident(u)
+            if not was_v:
+                push_incident(v)
+
+
+    # ---------- phase 4: augmentation chords ----------
+    def augment(self, det_target=None, cut_target=None, w_det=None,
+                w_cut=None, w_cov_frac=None, min_ratio=None, max_iter=200):
+        p = self.p
+        det_target = p["det_target"] if det_target is None else det_target
+        cut_target = p["cut_target"] if cut_target is None else cut_target
+        min_ratio = p["aug_min_ratio"] if min_ratio is None else min_ratio
+        for _ in range(max_iter):
+            m = self.metrics(want_dist=True)
+            if m["detour"] <= det_target and m["cutoff"] <= cut_target:
+                break
+            D, Dpp, straight = m["dist"], m["Dpp"], m["straight"]
+            es, bridges = m["es"], m["bridges"]
+            bridge_pos = {ei for ei, _ in bridges}
+            comp, adj = {}, {}
+            for ei, e in enumerate(es):
+                if ei in bridge_pos:
+                    continue
+                adj.setdefault(e[0], []).append(e[1])
+                adj.setdefault(e[1], []).append(e[0])
+            cid = 0
+            for node in np.nonzero(self.active)[0]:
+                node = int(node)
+                if node in comp:
+                    continue
+                stack = [node]; comp[node] = cid
                 while stack:
-                    cur = stack.pop()
-                    for nb, ei in tree_adj.get(cur, []):
-                        if not seen[nb]:
-                            seen[nb] = True; par_node[nb] = cur; depth[nb] = depth[cur] + 1
-                            pref[nb] = pref[cur] + (EL[ei] if ei in sep else 0.0)
-                            stack.append(nb)
-            def lca(a, b):
-                while depth[a] > depth[b]:
-                    a = par_node[a]
-                while depth[b] > depth[a]:
-                    b = par_node[b]
-                while a != b:
-                    a = par_node[a]; b = par_node[b]
-                return a
-            for k, ei in enumerate(cand):
-                a, b = comp.get(int(U[ei])), comp.get(int(V[ei]))
-                if a is None or b is None or a == b:
+                    x = stack.pop()
+                    for y in adj.get(x, []):
+                        if y not in comp:
+                            comp[y] = cid; stack.append(y)
+                cid += 1
+            rows, cols, ws = [], [], []
+            for ei, sp in bridges:
+                e = es[ei]
+                wgt = e[2] if 0 < sp < self.P else 0.0
+                a, b = comp[e[0]], comp[e[1]]
+                rows += [a, b]; cols += [b, a]; ws += [wgt, wgt]
+            if cid > 1 and rows:
+                tg = csr_matrix((ws, (rows, cols)), shape=(cid, cid))
+                comp_dist = sp_dijkstra(tg)
+                comp_dist[~np.isfinite(comp_dist)] = 0.0
+            else:
+                comp_dist = np.zeros((max(cid, 1), max(cid, 1)))
+            # candidate chords: active-active <=chord_km, peak-active <=8,
+            # peak-peak <=12 (straight peak chords are the cheapest detour)
+            act = np.nonzero(self.active)[0]
+            pair_sets = []
+            pr = cKDTree(self.nodes[act]).query_pairs(p["chord_km"], output_type="ndarray")
+            if len(pr):
+                pair_sets.append(np.column_stack([act[pr[:, 0]], act[pr[:, 1]]]))
+            pk = cKDTree(self.nodes[act]).query_ball_point(self.peaks, 8.0)
+            extra = [(i, int(act[j])) for i, js in enumerate(pk) for j in js if act[j] != i]
+            if extra:
+                pair_sets.append(np.array(extra))
+            pp = cKDTree(self.peaks).query_pairs(12.0, output_type="ndarray")
+            if len(pp):
+                pair_sets.append(pp)
+            if not pair_sets:
+                break
+            pairs = np.vstack(pair_sets)
+            pairs = np.sort(pairs, axis=1)
+            pairs = pairs[pairs[:, 0] != pairs[:, 1]]
+            key = pairs[:, 0].astype(np.int64) * len(self.nodes) + pairs[:, 1]
+            pairs = pairs[np.unique(key, return_index=True)[1]]
+            U, V = pairs[:, 0], pairs[:, 1]
+            L = np.hypot(*(self.nodes[U] - self.nodes[V]).T)
+            existing = np.array([(int(u), int(v)) in self.edge_key
+                                 for u, v in zip(U.tolist(), V.tolist())])
+            keep = (L >= 0.45) & ~existing
+            U, V, L = U[keep], V[keep], L[keep]
+            if len(U) == 0:
+                break
+            cu = np.array([comp[int(u)] for u in U]); cv = np.array([comp[int(v)] for v in V])
+            bridge_elim = comp_dist[cu, cv]
+            # prefilter: chord must shortcut the current u-v route appreciably
+            # (route via peaks is an upper bound proxy) or kill counted bridges
+            # current u-v distance <= min_i D[i,u]+D[i,v]; also >= |D[i,u]-D[i,v]| max
+            lower = np.abs(D[:, U] - D[:, V]).max(axis=0)
+            keep = (L < 0.95 * np.maximum(lower, L)) | (bridge_elim > 0.25 * L) | (L < 2.0)
+            # the lower-bound test is weak; use it only to drop hopeless long chords
+            keep = (bridge_elim > 0.2 * L) | (L <= 6.0) | (lower > 1.15 * L)
+            U, V, L, bridge_elim = U[keep], V[keep], L[keep], bridge_elim[keep]
+            if len(U) == 0:
+                break
+            iu = np.triu_indices(self.P, 1)
+            W = np.zeros_like(straight)
+            W[iu] = 1.0 / straight[iu] / len(iu[0])
+            W = W + W.T
+            red = np.empty(len(U))
+            for s0 in range(0, len(U), 256):
+                uu, vv, ll = U[s0:s0 + 256], V[s0:s0 + 256], L[s0:s0 + 256]
+                du = D[:, uu].T; dv = D[:, vv].T
+                alt = np.minimum(du[:, :, None] + ll[:, None, None] + dv[:, None, :],
+                                 dv[:, :, None] + ll[:, None, None] + du[:, None, :])
+                red[s0:s0 + 256] = np.maximum(0.0, Dpp[None] - alt).reshape(len(uu), -1) @ W.ravel() / 2.0
+            wd = (p["w_det"] if w_det is None else w_det) if m["detour"] > det_target else 0.0
+            wc = (p["w_cut"] if w_cut is None else w_cut) if m["cutoff"] > cut_target else 0.0
+            w_cov = (0.35 if w_cov_frac is None else w_cov_frac) * p["w_cov"] \
+                if self.cov < p["cov_target"] + 0.01 else 0.0
+            if p["w_save"] > 0:
+                es_u = np.array([e[0] for e in es]); es_v = np.array([e[1] for e in es])
+                es_w = np.array([e[2] for e in es])
+                remap = np.full(len(self.nodes), -1, dtype=np.int64)
+                remap[act] = np.arange(len(act))
+                gg = csr_matrix((np.r_[es_w, es_w],
+                                 (np.r_[remap[es_u], remap[es_v]],
+                                  np.r_[remap[es_v], remap[es_u]])),
+                                shape=(len(act), len(act)))
+                dall = sp_dijkstra(gg)
+                save = np.maximum(0.0, dall[remap[U], remap[V]] - L)
+            else:
+                save = np.zeros(len(U))
+            score0 = (wd * red + wc * bridge_elim + p["w_save"] * save) / L
+            top = np.argsort(-score0, kind='stable')[:240]
+            cand = []
+            for t in top:
+                u, v = int(U[t]), int(V[t])
+                cells = self.corridor_cells(u, v)
+                new_pop = float(self.pop[cells[self.covered[cells] == 0]].sum()) if len(cells) else 0.0
+                benefit = (wd * red[t] + wc * bridge_elim[t]
+                           + p["w_save"] * save[t]
+                           + w_cov * new_pop / self.total_pop)
+                cand.append((benefit / L[t], u, v, cells))
+            cand.sort(key=lambda x: -x[0])
+            added = 0
+            used_nodes = set()
+            for ratio, u, v, cells in cand:
+                if added >= p["aug_batch"] or ratio < min_ratio:
+                    break
+                if added and (u in used_nodes or v in used_nodes):
                     continue
-                w = lca(a, b)
-                cut_gain[k] = pref[a] + pref[b] - 2 * pref[w]
-        newpop = edge_new_pop()
-        cov_gain = newpop[cand] / total_pop
-        # score: detour gain (sum over pairs) scaled + cutoff km + coverage
-        # weights: 1.0 detour-sum unit ~ ? ; tune via chord_weight
-        need_det = max(0.0, det - par["detour_target"])
-        need_cut = max(0.0, cut_share - par["cutoff_target"])
-        score = (par["chord_weight"] * gains * (1.0 if need_det > 0 else 0.15)
-                 + cut_gain * (2.0 if need_cut > 0 else 0.2)
-                 + cov_gain * 40.0) / EL[cand]
-        best = int(np.argmax(score))
-        if score[best] <= 1e-9:
-            break
-        add_edge(int(cand[best]))
-
-    # ---- phase 3: coverage branches (frontier greedy) ----
-    heap = []
-    def push_frontier():
-        cand = np.where(~in_net & (net_nodes[U] ^ net_nodes[V]))[0]
-        newpop = edge_new_pop()
-        for ei in cand:
-            g = (newpop[ei] / total_pop) / EL[ei]
-            heapq.heappush(heap, (-g, int(ei)))
-    push_frontier()
-    while heap and coverage() < par["cov_max"]:
-        negg, ei = heapq.heappop(heap)
-        if in_net[ei]:
-            continue
-        if not (net_nodes[U[ei]] ^ net_nodes[V[ei]]):
-            continue
-        # recompute true gain
-        cells = inc_c_s[inc_start[ei]:inc_start[ei + 1]]
-        gain = float(cell_pop[cells[cover_count[cells] == 0]].sum() / total_pop) / EL[ei]
-        thr = par["cov_gain_min"] if coverage() >= par.get("cov_target", 0) else par["cov_gain_min"] * 0.30
-        if gain < thr:
-            if -negg < thr * 1.5:
+                self.add_edge(u, v, cells)
+                used_nodes.add(u); used_nodes.add(v)
+                added += 1
+            if added == 0:
                 break
-            continue
-        add_edge(ei)
-        # push new frontier edges from the newly added node
-        newnode = int(V[ei] if net_nodes[U[ei]] else U[ei])
-        # (net_nodes already updated by add_edge; find the far end:)
-        for ej in adj[newnode]:
-            if not in_net[ej] and (net_nodes[U[ej]] ^ net_nodes[V[ej]]):
-                cells_j = inc_c_s[inc_start[ej]:inc_start[ej + 1]]
-                gj = float(cell_pop[cells_j[cover_count[cells_j] == 0]].sum() / total_pop) / EL[ej]
-                heapq.heappush(heap, (-gj, int(ej)))
 
-    # ---- phase 4: prune ----
-    # repeatedly remove low-value edges: unique coverage share per km below
-    # threshold, not a peak-separating bridge; batch then verify detour.
-    for _round in range(6):
-        D = peak_distances(); det = detour_of(D)
-        bridges, sep, comp, tree_adj, cutoff_km = bridges_and_cutoff()
-        length = net_length(); cut_share = cutoff_km / max(length, 1e-9)
-        idx = np.where(in_net)[0]
-        # unique coverage per edge
-        uniq = np.zeros(m)
-        w = cell_pop[inc_c] * (cover_count[inc_c] == 1)
-        uniq = np.bincount(inc_e, weights=w, minlength=m)
-        order_e = idx[np.argsort((uniq[idx] / total_pop) / EL[idx])]
-        removed = []
-        for ei in order_e:
-            if ei in sep:
-                continue
-            gain_share_per_km = (uniq[ei] / total_pop) / EL[ei]
-            if gain_share_per_km >= par["cov_gain_min"] * par.get("prune_factor",1.0):
+    # ---------- phase 5: pruning ----------
+    def _connected_to_peak0(self):
+        adj = {}
+        for idx, e in enumerate(self.edges):
+            if e[4]:
+                adj.setdefault(e[0], []).append(e[1])
+                adj.setdefault(e[1], []).append(e[0])
+        seen = {0}
+        stack = [0]
+        while stack:
+            x = stack.pop()
+            for y in adj.get(x, []):
+                if y not in seen:
+                    seen.add(y); stack.append(y)
+        return seen
+
+    def prune(self):
+        p = self.p
+        for _pass in range(2):
+            order = []
+            for idx, e in enumerate(self.edges):
+                if not e[4]:
+                    continue
+                cells = e[3]
+                uniq = float(self.pop[cells[self.covered[cells] == 1]].sum()) if len(cells) else 0.0
+                order.append((uniq / self.total_pop / e[2], -e[2], idx))
+            order.sort()
+            removed = 0
+            for _loss, _neglen, idx in order:
+                if not self.edges[idx][4]:
+                    continue
+                cells0 = self.edges[idx][3]
+                uniq0 = float(self.pop[cells0[self.covered[cells0] == 1]].sum()) if len(cells0) else 0.0
+                if self.cov - uniq0 / self.total_pop < p["cov_floor"]:
+                    continue
+                saved = self.edges[idx][:]
+                self.remove_edge(idx)
+                # any coverage branch cut off from the peaks is worthless:
+                # it must go too, and its coverage is really lost
+                conn = self._connected_to_peak0()
+                detached = [j for j, e in enumerate(self.edges)
+                            if e[4] and (e[0] not in conn or e[1] not in conn)]
+                saved_detached = [(j, self.edges[j][:]) for j in detached]
+                for j in detached:
+                    self.remove_edge(j)
+                m = self.metrics()
+                if (self.cov >= p["cov_floor"] and m["detour"] <= p["det_cap"]
+                        and m["cutoff"] <= p["cut_cap"]):
+                    removed += 1 + len(detached)
+                    for j, sv in saved_detached:
+                        if sv[5] >= 0:
+                            self.cand_selected[sv[5]] = False
+                    if saved[5] >= 0:
+                        self.cand_selected[saved[5]] = False
+                    # refresh active flags
+                    self.active[:] = False
+                    for e in self.edges:
+                        if e[4]:
+                            self.active[e[0]] = self.active[e[1]] = True
+                    self.active[:self.P] = True
+                else:
+                    for j, sv in [(idx, saved)] + saved_detached:
+                        self.edges[j] = sv
+                        u, v, length, cells2 = sv[:4]
+                        self.edge_key[(min(u, v), max(u, v))] = j
+                        self.total_len += length
+                        if len(cells2):
+                            gained = cells2[self.covered[cells2] == 0]
+                            self.covered_pop += float(self.pop[gained].sum())
+                            self.covered[cells2] += 1
+                        if len(sv[6]):
+                            self.soft[sv[6]] += 1
+            if removed == 0:
                 break
-            # don't disconnect a peak leaf / any peak
-            # (sep check covers peak separation; leaf non-peak is fine)
-            removed.append(int(ei))
-            if len(removed) >= 15:
-                break
-        if not removed:
-            break
-        # apply removals, then verify; revert batch if detour/cutoff blow up
-        saved = []
-        for ei in removed:
-            in_net[ei] = False
-            cells = inc_c_s[inc_start[ei]:inc_start[ei + 1]]
-            np.add.at(cover_count, cells, -1)
-            saved.append(ei)
-        D2 = peak_distances()
-        pd2 = D2[:, :npk]
-        ok = np.isfinite(pd2).all() and detour_of(D2) <= max(par["detour_target"] + 0.02, det + 0.01)
-        if ok:
-            _, _, _, _, ck2 = bridges_and_cutoff()
-            ok = ck2 / max(net_length(), 1e-9) <= max(par["cutoff_target"] + 0.01, cut_share + 0.005)
-        if not ok:
-            for ei in saved:
-                in_net[ei] = True
-                cells = inc_c_s[inc_start[ei]:inc_start[ei + 1]]
-                np.add.at(cover_count, cells, 1)
-            break
+
+    def build(self):
+        self.core_tree()
+        if self.p["augment_first"]:
+            self.augment()
+        self.coverage_growth()
+        self.augment()
+        self.prune()
+        if self.cov < self.p["cov_floor"]:
+            self.coverage_growth(target=self.p["cov_target"])
+            self.prune()
+        return self.to_network()
+
+    def to_network(self):
+        es = self.alive_edges()
+        used = sorted({e[0] for e in es} | {e[1] for e in es} | set(range(self.P)))
+        remap = {old: i for i, old in enumerate(used)}
+        return {
+            "nodes": [[float(self.nodes[i][0]), float(self.nodes[i][1])] for i in used],
+            "links": [[remap[e[0]], remap[e[1]]] for e in es],
+            "peaks": [remap[i] for i in range(self.P)],
+        }
 
 
-    # ---- phase 5: bypass degree-2 zigzags ----
-    for _pass in range(8):
-        # degree and neighbours in current network
-        nbrs = {}
-        for i in np.where(in_net)[0]:
-            nbrs.setdefault(int(U[i]), []).append(int(i))
-            nbrs.setdefault(int(V[i]), []).append(int(i))
-        improved = False
-        for b, eis in list(nbrs.items()):
-            if b < npk or len(eis) != 2:
-                continue
-            e1, e2 = eis
-            a = int(V[e1]) if int(U[e1]) == b else int(U[e1])
-            c = int(V[e2]) if int(U[e2]) == b else int(U[e2])
-            if a == c:
-                continue
-            eac = edge_id.get((min(a, c), max(a, c)))
-            if eac is None or in_net[eac]:
-                continue
-            save = EL[e1] + EL[e2] - EL[eac]
-            if save < 0.05:
-                continue
-            # coverage loss if e1,e2 removed and eac added
-            cells1 = inc_c_s[inc_start[e1]:inc_start[e1+1]]
-            cells2 = inc_c_s[inc_start[e2]:inc_start[e2+1]]
-            cellsac = set(inc_c_s[inc_start[eac]:inc_start[eac+1]].tolist())
-            loss = 0.0
-            seen = set()
-            for cells in (cells1, cells2):
-                for cell in cells:
-                    if cell in seen:
-                        continue
-                    seen.add(cell)
-                    cnt = cover_count[cell] - (1 if cell in cells1 else 0) - (1 if cell in cells2 else 0)
-                    if cnt <= 0 and cell not in cellsac:
-                        loss += cell_pop[cell]
-            if loss / total_pop > save * par["cov_gain_min"] * par.get("bypass_factor", 1.2):
-                continue
-            if coverage() - loss / total_pop < par.get("cov_target", 0) - 0.02:
-                continue
-            for ei in (e1, e2):
-                in_net[ei] = False
-                np.add.at(cover_count, inc_c_s[inc_start[ei]:inc_start[ei+1]], -1)
-            add_edge(eac)
-            improved = True
-        if not improved:
-            break
+STARTS = [
+    dict(spacing=0.75),
+    dict(spacing=0.6, soft_discount=0.30),
+    dict(spacing=1.0, cov_max_len=1.5, path_discount=0.30),
+    dict(spacing=0.75, lat_offset=(0.375, 0.375), soft_discount=0.60,
+         w_det=380.0, w_cut=2.0),
+    dict(spacing=0.75, lat_offset=(0.375, 0.375), soft_discount=0.75,
+         w_det=380.0, w_cut=2.0, path_discount=0.60),
+    dict(spacing=0.9, lat_offset=(0.45, 0.0), soft_discount=0.60,
+         w_det=450.0, cov_max_len=2.0),
+]
 
-    # ---- output: keep only component containing peaks, renumber ----
-    idx = np.where(in_net)[0]
-    used = np.zeros(n, bool)
-    used[U[idx]] = True; used[V[idx]] = True
-    used[:npk] = True
-    remap = -np.ones(n, dtype=int)
-    remap[used] = np.arange(used.sum())
-    out_nodes = nodes[used]
-    out_links = [[int(remap[U[i]]), int(remap[V[i]])] for i in idx]
-    out_peaks = [int(remap[a]) for a in range(npk)]
-    return {"nodes": [[float(x), float(y)] for x, y in out_nodes],
-            "links": out_links, "peaks": out_peaks}
+
+def build_best(people, peaks, params=None):
+    """Deterministic multi-start: a few lattice spacings / greedy
+    temperaments, keep the shortest network meeting the internal
+    safety targets (all peaks counted).  Targets adapt to city size:
+    bigger cities tend to have more extensive real railways, so the
+    coverage bar rises and detour/cut-off bars tighten with population."""
+    pop = float(sum(p[2] for p in people))
+    t = (math.log10(max(pop, 1e6)) - math.log10(3e6)) / (math.log10(13e6) - math.log10(3e6))
+    t = min(1.15, max(-0.15, t))
+    adapt = dict(
+        cov_target=0.755 + 0.040 * t,
+        det_target=1.40 - 0.06 * t,
+        cut_target=0.028 - 0.014 * t,
+    )
+    adapt["cov_floor"] = adapt["cov_target"] - 0.015
+    adapt["det_cap"] = adapt["det_target"] + 0.03
+    adapt["cut_cap"] = adapt["cut_target"] + 0.008
+    sel_cov = adapt["cov_target"] - 0.018
+    sel_det = adapt["det_target"] + 0.04
+    sel_cut = adapt["cut_target"] + 0.009
+    params = dict(adapt, **(params or {}))
+    best = None
+    for si, over in enumerate(STARTS):
+        p = dict(over)
+        if params:
+            p.update(params)
+        b = Builder(people, peaks, p)
+        net = b.build()
+        m = b.metrics()
+        feasible = (b.cov >= sel_cov and m["detour"] <= sel_det
+                    and m["cutoff"] <= sel_cut)
+        penalty = (max(0.0, sel_cov - b.cov) * 4000.0
+                   + max(0.0, m["detour"] - sel_det) * 1500.0
+                   + max(0.0, m["cutoff"] - sel_cut) * 6000.0)
+        key = (0 if feasible else 1, b.total_len + penalty, si)
+        if best is None or key < best[0]:
+            best = (key, net, b, dict(start=si, feasible=feasible,
+                                      length=b.total_len, cov=b.cov,
+                                      detour=m["detour"], cutoff=m["cutoff"]))
+    return best[1], best[2], best[3]
+
+
+def build_network(people, peaks, params=None):
+    return build_best(people, peaks, params)[0]
 
 
 if __name__ == "__main__":
     city = json.load(open(sys.argv[1]))
-    net = build(city["people"], city["peaks"])
+    net = build_network(city["people"], city["peaks"])
     json.dump(net, open(sys.argv[2], "w"))

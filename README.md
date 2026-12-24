@@ -4,10 +4,10 @@
 
 ## Submission text
 
-76.6 (real railway beaten in 5 of 5 practice cities)
+71.1 (real railway beaten in 5 of 5 practice cities)
 
-On a 1 km lattice over populated ground it greedily routes a core joining every peak, discounting track through crowded cells, then adds shortcut and cycle edges until detour and cut-off targets (adapted to city size) are met. It then grows coverage branches by newly covered people per km and prunes or bypasses edges whose unique coverage is worth less than their length.
+Deterministic multi-start lattice greedy: a peak core grown by population-discounted Steiner insertion, then chords priced by detour/cut-off/coverage benefit, then coverage branches grown with a ~2 km spacing discount, then pruning. Safety targets for coverage, detour and cut-off adapt to city population; the shortest of six fixed starts meeting them wins.
 
-Adapting the coverage and detour targets to city population, instead of chasing one fixed coverage everywhere, saved the most track.
+Population-adaptive targets plus spacing-discounted coverage growth saved the most track (79.8 -> 71.1 practice).
 
-It will likely fail in a city whose real railway is far more extensive than its population suggests (very high coverage or very low cut-off), or where peaks sit in sparse corridors the routing discount undervalues.
+A final city whose real railway is far denser than its population suggests (coverage >0.80 or cut-off <0.015) could fail one test and score 150.
