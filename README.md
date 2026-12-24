@@ -4,7 +4,7 @@
 
 ## Submission text
 
-79.8 (real railway beaten in 5 of 5 practice cities)
+76.6 (real railway beaten in 5 of 5 practice cities)
 
 On a 1 km lattice over populated ground it greedily routes a core joining every peak, discounting track through crowded cells, then adds shortcut and cycle edges until detour and cut-off targets (adapted to city size) are met. It then grows coverage branches by newly covered people per km and prunes or bypasses edges whose unique coverage is worth less than their length.
 
